@@ -30,7 +30,7 @@ def read_examples(path):
     return load_dataset("json", data_files=str(path), split="train")
 
 
-def encode(row, tokenizer):
+def encode(row, tokenizer, completion_only):
     if "question" in row:
         question, answer = row["question"], row["answer"]
     else:
@@ -45,14 +45,18 @@ def encode(row, tokenizer):
     prompt_ids = tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True)
     answer_ids = tokenizer.encode(number.replace(",", ""), add_special_tokens=False)
     answer_ids.append(tokenizer.eos_token_id)
+    
+    input_ids = prompt_ids + answer_ids
+    # Создаем labels: если completion_only, то промпт заменяем на -100, иначе оставляем как есть
+    labels = [-100] * len(prompt_ids) + answer_ids if completion_only else input_ids
+    
     return {
-        "input_ids": prompt_ids + answer_ids,
-        "completion_mask": [0] * len(prompt_ids) + [1] * len(answer_ids),
+        "input_ids": input_ids,
+        "labels": labels,
     }
 
-
-def prepare(data, tokenizer, max_length):
-    tokens = data.map(encode, fn_kwargs={"tokenizer": tokenizer}, remove_columns=data.column_names)
+def prepare(data, tokenizer, max_length, completion_only):
+    tokens = data.map(encode, fn_kwargs={"tokenizer": tokenizer, "completion_only": completion_only}, remove_columns=data.column_names)
     kept = tokens.filter(lambda row: len(row["input_ids"]) <= max_length)
     print(f"Осталось {len(kept)} из {len(data)} примеров, лимит {max_length} токенов.")
     if not len(kept):
@@ -61,21 +65,22 @@ def prepare(data, tokenizer, max_length):
 
 
 def check_batch(trainer, tokenizer, completion_only):
-    # Берём тот же collator, которым Trainer будет собирать батчи для модели.
     rows = [trainer.train_dataset[i] for i in range(min(2, len(trainer.train_dataset)))]
     batch = trainer.data_collator(rows)
     for i, row in enumerate(rows):
         ids = torch.tensor(row["input_ids"])
-        mask = torch.tensor(row["completion_mask"], dtype=torch.bool)
+        expected = torch.tensor(row["labels"])
         length = len(ids)
-        expected = ids.masked_fill(~mask, -100) if completion_only else ids
         labels = batch["labels"][i]
+        
         if (not torch.equal(batch["input_ids"][i, :length], ids)
                 or not torch.equal(labels[:length], expected)
                 or torch.any(labels[length:] != -100)):
             raise ValueError("Метки батча расходятся с ожидаемой границей ответа.")
-        answer = tokenizer.decode(ids[mask].tolist())
-        # При causal shift первая позиция не участвует в loss в обоих режимах.
+        
+        # Декодируем только те токены, где label != -100
+        active_tokens = [t for t, l in zip(ids.tolist(), expected.tolist()) if l != -100]
+        answer = tokenizer.decode(active_tokens)
         print(f"Пример {i + 1}: ответ {answer!r}, целевых позиций {int((labels[1:] != -100).sum())}.")
 
 
@@ -103,21 +108,26 @@ def main():
     set_seed(args.seed)
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     data = read_examples(args.data)
+
     # Сплит одинаков для A/B и повторов с другим сидом обучения.
     split = data.train_test_split(test_size=0.05, seed=42)
     train, val = split["train"], split["test"]
     if args.smoke:
         train = train.select(range(min(8, len(train))))
         val = val.select(range(min(4, len(val))))
-    train = prepare(train, tokenizer, args.max_length)
-    val = prepare(val, tokenizer, args.max_length)
+        
+    # Переносим определение completion_only СЮДА
+    completion_only = args.mode == "completion"
+    
+    train = prepare(train, tokenizer, args.max_length, completion_only)
+    val = prepare(val, tokenizer, args.max_length, completion_only)
 
     model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.float16 if cuda else torch.float32)
     model.config.use_cache = False
-    completion_only = args.mode == "completion"
+
     config = SFTConfig(
         output_dir=str(output), seed=args.seed, data_seed=args.seed,
-        completion_only_loss=completion_only, dataset_kwargs={"skip_prepare_dataset": True},
+        dataset_kwargs={"skip_prepare_dataset": True}, # Убрали completion_only_loss
         max_length=args.max_length, packing=False,
         fp16=cuda, bf16=False, gradient_checkpointing=False, optim="adamw_torch",
         learning_rate=1e-4, per_device_train_batch_size=2, per_device_eval_batch_size=2,
